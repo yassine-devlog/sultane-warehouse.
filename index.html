@@ -1,0 +1,616 @@
+<!DOCTYPE html>
+
+<html lang="en">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>Warehouse OPS · Luxembourg</title>
+
+  <!-- Tailwind CSS CDN -->
+
+  <script src="https://cdn.tailwindcss.com"></script>
+
+  <!-- Google Fonts -->
+
+  <link rel="preconnect" href="https://fonts.googleapis.com" />
+  <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin />
+  <link href="https://fonts.googleapis.com/css2?family=JetBrains+Mono:wght@400;600;700;800&display=swap" rel="stylesheet" />
+
+  <!-- React 18 + Babel (no build step) -->
+
+  <script crossorigin src="https://unpkg.com/react@18/umd/react.production.min.js"></script>
+
+  <script crossorigin src="https://unpkg.com/react-dom@18/umd/react-dom.production.min.js"></script>
+
+  <script src="https://unpkg.com/@babel/standalone/babel.min.js"></script>
+
+  <!-- Lucide Icons (UMD) -->
+
+  <script src="https://unpkg.com/lucide@latest/dist/umd/lucide.min.js"></script>
+
+  <script>
+    tailwind.config = {
+      theme: {
+        extend: {
+          fontFamily: { mono: ['"JetBrains Mono"', 'monospace'] }
+        }
+      }
+    }
+  </script>
+
+  <style>
+    * { box-sizing: border-box; margin: 0; padding: 0; }
+    body { background: #0f172a; font-family: 'JetBrains Mono', monospace; }
+    .grid-bg {
+      background-image:
+        repeating-linear-gradient(0deg, transparent, transparent 24px, rgba(255,255,255,0.025) 24px, rgba(255,255,255,0.025) 25px),
+        repeating-linear-gradient(90deg, transparent, transparent 24px, rgba(255,255,255,0.025) 24px, rgba(255,255,255,0.025) 25px);
+    }
+    .spin { animation: spin 1s linear infinite; }
+    @keyframes spin { from { transform: rotate(0deg); } to { transform: rotate(360deg); } }
+    select option { background: #1e293b; color: #f1f5f9; }
+    input[type="time"]::-webkit-calendar-picker-indicator { filter: invert(0.5); }
+    .task-enter { animation: fadeUp 0.3s ease forwards; }
+    @keyframes fadeUp {
+      from { opacity: 0; transform: translateY(10px); }
+      to   { opacity: 1; transform: translateY(0); }
+    }
+    ::-webkit-scrollbar { width: 6px; }
+    ::-webkit-scrollbar-track { background: #0f172a; }
+    ::-webkit-scrollbar-thumb { background: #334155; border-radius: 3px; }
+  </style>
+
+</head>
+<body>
+
+<div id="root"></div>
+
+<script type="text/babel">
+const { useState, useEffect, useCallback } = React;
+
+// ── Lucide icon helper (UMD build exposes window.lucide) ─────────────────────
+function Icon({ name, size = 16, className = "" }) {
+  const ref = React.useRef(null);
+  useEffect(() => {
+    if (ref.current && window.lucide) {
+      ref.current.innerHTML = "";
+      const svg = window.lucide.createElement(name);
+      if (svg) {
+        svg.setAttribute("width", size);
+        svg.setAttribute("height", size);
+        ref.current.appendChild(svg);
+      }
+    }
+  }, [name, size]);
+  return <span ref={ref} className={`inline-flex items-center justify-center ${className}`} />;
+}
+
+// ── AI Priority Engine ────────────────────────────────────────────────────────
+async function getAIPriority(task) {
+  const prompt = `You are an AI task prioritizer for a professional warehouse in Luxembourg.
+Analyze this warehouse task and return a JSON object ONLY (no markdown, no explanation, no backticks):
+
+Task:
+- Type: ${task.type}
+- Description: ${task.description}
+- Location/Aisle: ${task.location || "N/A"}
+- SKU/Pallet: ${task.sku || "N/A"}
+- Truck Departure: ${task.truckDeparture || "N/A"}
+- Requires Forklift: ${task.requiresForklift ? "Yes" : "No"}
+- Safety Issue: ${task.isSafety ? "Yes" : "No"}
+- Notes: ${task.notes || "None"}
+
+Return exactly this JSON shape with no extra text:
+{"score":<integer 1-100>,"priority":"CRITICAL|HIGH|MEDIUM|LOW","reason":"<one sentence max 15 words>"}
+
+Rules (apply in order):
+1. Safety hazard → CRITICAL, score 90-100
+2. Truck departs in <2 hours → CRITICAL, score 85-99
+3. Truck departs in 2-4 hours → HIGH, score 65-84
+4. Shipping/Picking with forklift needed → HIGH, score 60-80
+5. Standard operational → MEDIUM, score 30-59
+6. Inventory or non-urgent → LOW, score 1-29`;
+
+  try {
+    const res = await fetch("https://api.anthropic.com/v1/messages", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({
+        model: "claude-sonnet-4-20250514",
+        max_tokens: 200,
+        messages: [{ role: "user", content: prompt }],
+      }),
+    });
+    const data = await res.json();
+    const raw = (data.content || []).find(b => b.type === "text")?.text || "{}";
+    const clean = raw.replace(/```json|```/g, "").trim();
+    return JSON.parse(clean);
+  } catch (e) {
+    return { score: 50, priority: "MEDIUM", reason: "Could not assess priority automatically." };
+  }
+}
+
+// ── Constants ─────────────────────────────────────────────────────────────────
+const TASK_TYPES = [
+  { value: "Receiving",       color: "#60a5fa", iconName: "Archive"      },
+  { value: "Picking",         color: "#fbbf24", iconName: "Package"      },
+  { value: "Packing",         color: "#c084fc", iconName: "ClipboardList"},
+  { value: "Shipping",        color: "#34d399", iconName: "Truck"        },
+  { value: "Inventory Count", color: "#22d3ee", iconName: "BarChart3"    },
+];
+
+const PRIORITY = {
+  CRITICAL: { bar: "#ef4444", badgeBg: "rgba(239,68,68,0.15)",   badgeBorder: "rgba(239,68,68,0.4)",   text: "#f87171" },
+  HIGH:     { bar: "#f97316", badgeBg: "rgba(249,115,22,0.15)",  badgeBorder: "rgba(249,115,22,0.4)",  text: "#fb923c" },
+  MEDIUM:   { bar: "#eab308", badgeBg: "rgba(234,179,8,0.15)",   badgeBorder: "rgba(234,179,8,0.4)",   text: "#facc15" },
+  LOW:      { bar: "#64748b", badgeBg: "rgba(100,116,139,0.15)", badgeBorder: "rgba(100,116,139,0.4)", text: "#94a3b8" },
+};
+
+const EMPTY = {
+  type: "Receiving", description: "", location: "",
+  sku: "", truckDeparture: "", requiresForklift: false, isSafety: false, notes: "",
+};
+
+const SEED = [
+  { id: 1, type: "Shipping",        description: "Load pallets for morning truck to Mersch depot",       location: "Dock B-3",  sku: "PLT-2241", truckDeparture: "06:30", requiresForklift: true,  isSafety: false, notes: "", priority: "CRITICAL", score: 92, reason: "Truck departs in under 1 hour — immediate action required.", done: false },
+  { id: 2, type: "Receiving",       description: "Unload incoming delivery from Cactus supplier",        location: "Dock A-1",  sku: "INV-5521", truckDeparture: "",      requiresForklift: true,  isSafety: false, notes: "", priority: "HIGH",     score: 72, reason: "Forklift required; receiving dock must be cleared.",        done: false },
+  { id: 3, type: "Picking",         description: "Oil spill on floor — hazard near racking system",     location: "Aisle C-7", sku: "",         truckDeparture: "",      requiresForklift: false, isSafety: true,  notes: "", priority: "CRITICAL", score: 98, reason: "Safety hazard — oil spill poses immediate injury risk.",    done: false },
+  { id: 4, type: "Inventory Count", description: "Count frozen goods section before end of shift",      location: "Zone F-2",  sku: "SKU-0042", truckDeparture: "",      requiresForklift: false, isSafety: false, notes: "", priority: "LOW",      score: 20, reason: "Non-urgent inventory task; no time constraint detected.",   done: false },
+  { id: 5, type: "Packing",         description: "Prepare e-commerce orders for afternoon courier run", location: "Packing 3", sku: "ORD-8812", truckDeparture: "14:00", requiresForklift: false, isSafety: false, notes: "", priority: "HIGH",     score: 68, reason: "Courier departs in ~2 hours; packing must start now.",      done: false },
+];
+
+// ── Toggle Switch ─────────────────────────────────────────────────────────────
+function Toggle({ checked, onChange, label, iconName }) {
+  return (
+    <label style={{ display: "flex", alignItems: "center", gap: 8, cursor: "pointer" }}>
+      <div
+        onClick={onChange}
+        style={{
+          width: 40, height: 22, borderRadius: 11, border: "1px solid",
+          borderColor: checked ? "#f59e0b" : "#475569",
+          background: checked ? "#f59e0b" : "#1e293b",
+          display: "flex", alignItems: "center", padding: "0 3px",
+          transition: "all 0.2s", cursor: "pointer",
+        }}
+      >
+        <div style={{
+          width: 16, height: 16, borderRadius: "50%", background: "#fff",
+          transform: checked ? "translateX(18px)" : "translateX(0)",
+          transition: "transform 0.2s", boxShadow: "0 1px 3px rgba(0,0,0,0.4)",
+        }} />
+      </div>
+      <span style={{ display: "flex", alignItems: "center", gap: 5, fontSize: 11, color: "#94a3b8" }}>
+        <Icon name={iconName} size={12} />
+        {label}
+      </span>
+    </label>
+  );
+}
+
+// ── Stat Badge ────────────────────────────────────────────────────────────────
+function StatBadge({ label, value, color }) {
+  return (
+    <div style={{
+      background: "rgba(30,41,59,0.7)", border: "1px solid rgba(71,85,105,0.5)",
+      borderRadius: 10, padding: "10px 18px", textAlign: "center", minWidth: 80,
+    }}>
+      <div style={{ fontSize: 24, fontWeight: 900, color, fontFamily: "inherit" }}>{value}</div>
+      <div style={{ fontSize: 10, color: "#64748b", textTransform: "uppercase", letterSpacing: "0.1em", marginTop: 2 }}>{label}</div>
+    </div>
+  );
+}
+
+// ── Task Card ─────────────────────────────────────────────────────────────────
+function TaskCard({ task, onDelete, onToggle }) {
+  const p = PRIORITY[task.priority] || PRIORITY.MEDIUM;
+  const t = TASK_TYPES.find(x => x.value === task.type) || TASK_TYPES[0];
+
+  return (
+    <div className="task-enter" style={{
+      background: "rgba(30,41,59,0.75)", border: "1px solid rgba(71,85,105,0.5)",
+      borderLeft: `3px solid ${p.bar}`, borderRadius: 14,
+      opacity: task.done ? 0.5 : 1, transition: "opacity 0.3s",
+      padding: "16px 16px 12px 16px", position: "relative",
+    }}>
+      {/* top row */}
+      <div style={{ display: "flex", justifyContent: "space-between", alignItems: "flex-start", gap: 8, flexWrap: "wrap" }}>
+        <div style={{ display: "flex", alignItems: "center", gap: 7 }}>
+          <Icon name={t.iconName} size={14} className="" style={{ color: t.color }} />
+          <span style={{ fontSize: 10, fontWeight: 700, textTransform: "uppercase", letterSpacing: "0.12em", color: t.color }}>
+            {task.type}
+          </span>
+          {task.isSafety && (
+            <span style={{
+              display: "flex", alignItems: "center", gap: 4, fontSize: 10, fontWeight: 700,
+              background: "rgba(239,68,68,0.15)", color: "#f87171",
+              border: "1px solid rgba(239,68,68,0.4)", borderRadius: 4, padding: "2px 7px",
+            }}>
+              <Icon name="ShieldAlert" size={10} /> SAFETY
+            </span>
+          )}
+        </div>
+        <div style={{ display: "flex", alignItems: "center", gap: 6, flexShrink: 0 }}>
+          <span style={{
+            fontSize: 10, fontWeight: 700, padding: "2px 10px", borderRadius: 999,
+            background: p.badgeBg, color: p.text, border: `1px solid ${p.badgeBorder}`,
+          }}>{task.priority}</span>
+          <span style={{
+            fontSize: 11, fontFamily: "inherit", color: "#64748b",
+            background: "rgba(51,65,85,0.5)", borderRadius: 5, padding: "1px 8px",
+          }}>{task.score}</span>
+        </div>
+      </div>
+
+      {/* description */}
+      <p style={{
+        marginTop: 10, fontSize: 13, fontWeight: 700, lineHeight: 1.4,
+        color: task.done ? "#475569" : "#f1f5f9",
+        textDecoration: task.done ? "line-through" : "none",
+      }}>{task.description}</p>
+
+      {/* chips */}
+      <div style={{ display: "flex", flexWrap: "wrap", gap: 6, marginTop: 10 }}>
+        {task.location && (
+          <span style={{ display: "flex", alignItems: "center", gap: 5, fontSize: 11, color: "#94a3b8", background: "rgba(51,65,85,0.5)", borderRadius: 6, padding: "3px 9px" }}>
+            <Icon name="MapPin" size={10} />{task.location}
+          </span>
+        )}
+        {task.sku && (
+          <span style={{ display: "flex", alignItems: "center", gap: 5, fontSize: 11, color: "#94a3b8", background: "rgba(51,65,85,0.5)", borderRadius: 6, padding: "3px 9px" }}>
+            <Icon name="Hash" size={10} />{task.sku}
+          </span>
+        )}
+        {task.truckDeparture && (
+          <span style={{ display: "flex", alignItems: "center", gap: 5, fontSize: 11, color: "#fbbf24", background: "rgba(245,158,11,0.1)", border: "1px solid rgba(245,158,11,0.25)", borderRadius: 6, padding: "3px 9px" }}>
+            <Icon name="Clock" size={10} />{task.truckDeparture}
+          </span>
+        )}
+        {task.requiresForklift && (
+          <span style={{ display: "flex", alignItems: "center", gap: 5, fontSize: 11, color: "#38bdf8", background: "rgba(56,189,248,0.1)", border: "1px solid rgba(56,189,248,0.2)", borderRadius: 6, padding: "3px 9px" }}>
+            <Icon name="Zap" size={10} />Forklift
+          </span>
+        )}
+      </div>
+
+      {/* AI reason */}
+      {task.reason && (
+        <p style={{ marginTop: 8, fontSize: 11, color: "#475569", fontStyle: "italic", display: "flex", alignItems: "center", gap: 6 }}>
+          <Icon name="Cpu" size={10} />{task.reason}
+        </p>
+      )}
+
+      {/* actions */}
+      <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center", marginTop: 12, paddingTop: 10, borderTop: "1px solid rgba(71,85,105,0.3)" }}>
+        <button
+          onClick={() => onToggle(task.id)}
+          style={{ display: "flex", alignItems: "center", gap: 6, fontSize: 11, color: "#64748b", background: "none", border: "none", cursor: "pointer", fontFamily: "inherit" }}
+          onMouseOver={e => e.currentTarget.style.color = "#4ade80"}
+          onMouseOut={e => e.currentTarget.style.color = "#64748b"}
+        >
+          <Icon name={task.done ? "Circle" : "CheckCircle2"} size={13} />
+          {task.done ? "Mark Pending" : "Mark Done"}
+        </button>
+        <button
+          onClick={() => onDelete(task.id)}
+          style={{ background: "none", border: "none", cursor: "pointer", color: "#475569", fontFamily: "inherit" }}
+          onMouseOver={e => e.currentTarget.style.color = "#f87171"}
+          onMouseOut={e => e.currentTarget.style.color = "#475569"}
+        >
+          <Icon name="Trash2" size={14} />
+        </button>
+      </div>
+    </div>
+  );
+}
+
+// ── Main App ──────────────────────────────────────────────────────────────────
+function App() {
+  const [tasks, setTasks]               = useState(SEED);
+  const [form, setForm]                 = useState(EMPTY);
+  const [loading, setLoading]           = useState(false);
+  const [showForm, setShowForm]         = useState(false);
+  const [filterType, setFilterType]     = useState("All");
+  const [filterPriority, setFilterPriority] = useState("All");
+
+  const sorted = [...tasks]
+    .filter(t => filterType === "All" || t.type === filterType)
+    .filter(t => filterPriority === "All" || t.priority === filterPriority)
+    .sort((a, b) => a.done === b.done ? b.score - a.score : a.done ? 1 : -1);
+
+  const stats = {
+    pending:  tasks.filter(t => !t.done).length,
+    critical: tasks.filter(t => t.priority === "CRITICAL" && !t.done).length,
+    safety:   tasks.filter(t => t.isSafety && !t.done).length,
+    done:     tasks.filter(t => t.done).length,
+  };
+
+  const set = (key, val) => setForm(f => ({ ...f, [key]: val }));
+
+  const handleSubmit = async () => {
+    if (!form.description.trim()) return;
+    setLoading(true);
+    const ai = await getAIPriority(form);
+    setTasks(prev => [...prev, {
+      ...form, id: Date.now(),
+      priority: ai.priority || "MEDIUM",
+      score:    ai.score    || 50,
+      reason:   ai.reason   || "",
+      done: false,
+    }]);
+    setForm(EMPTY);
+    setShowForm(false);
+    setLoading(false);
+  };
+
+  const inputStyle = {
+    width: "100%", background: "rgba(51,65,85,0.5)", border: "1px solid rgba(71,85,105,0.5)",
+    borderRadius: 8, padding: "9px 12px", fontSize: 13, color: "#f1f5f9",
+    fontFamily: "inherit", outline: "none", transition: "border-color 0.2s",
+  };
+  const labelStyle = { display: "block", fontSize: 10, fontWeight: 700, color: "#64748b", textTransform: "uppercase", letterSpacing: "0.1em", marginBottom: 5 };
+
+  return (
+    <div style={{ minHeight: "100vh", background: "#0f172a", fontFamily: "'JetBrains Mono', monospace" }}>
+      {/* grid bg */}
+      <div className="grid-bg" style={{ position: "fixed", inset: 0, pointerEvents: "none" }} />
+
+      {/* ── HEADER ── */}
+      <header style={{
+        position: "sticky", top: 0, zIndex: 40,
+        background: "rgba(15,23,42,0.92)", backdropFilter: "blur(10px)",
+        borderBottom: "1px solid rgba(71,85,105,0.5)",
+      }}>
+        <div style={{ maxWidth: 960, margin: "0 auto", padding: "12px 16px", display: "flex", justifyContent: "space-between", alignItems: "center" }}>
+          <div style={{ display: "flex", alignItems: "center", gap: 12 }}>
+            <div style={{ padding: 9, background: "rgba(245,158,11,0.1)", border: "1px solid rgba(245,158,11,0.3)", borderRadius: 10 }}>
+              <Icon name="Warehouse" size={20} className="" style={{ color: "#fbbf24" }} />
+            </div>
+            <div>
+              <div style={{ fontSize: 15, fontWeight: 900, color: "#f1f5f9", letterSpacing: "-0.02em" }}>WAREHOUSE OPS</div>
+              <div style={{ fontSize: 9, color: "#475569", letterSpacing: "0.15em", marginTop: 1 }}>SMART TASK MANAGER · LUXEMBOURG</div>
+            </div>
+          </div>
+          <button
+            onClick={() => setShowForm(v => !v)}
+            style={{
+              display: "flex", alignItems: "center", gap: 8,
+              background: "#f59e0b", color: "#0f172a", fontFamily: "inherit",
+              fontWeight: 900, fontSize: 12, padding: "9px 18px",
+              borderRadius: 9, border: "none", cursor: "pointer",
+              boxShadow: "0 4px 20px rgba(245,158,11,0.25)", transition: "background 0.2s",
+            }}
+            onMouseOver={e => e.currentTarget.style.background = "#fbbf24"}
+            onMouseOut={e => e.currentTarget.style.background = "#f59e0b"}
+          >
+            <Icon name={showForm ? "X" : "Plus"} size={14} />
+            {showForm ? "CLOSE" : "NEW TASK"}
+          </button>
+        </div>
+      </header>
+
+      <div style={{ maxWidth: 960, margin: "0 auto", padding: "24px 16px" }}>
+
+        {/* ── STATS ── */}
+        <div style={{ display: "flex", gap: 10, flexWrap: "wrap", marginBottom: 24 }}>
+          <StatBadge label="Pending"  value={stats.pending}  color="#f1f5f9" />
+          <StatBadge label="Critical" value={stats.critical} color="#f87171" />
+          <StatBadge label="Safety"   value={stats.safety}   color="#fb923c" />
+          <StatBadge label="Done"     value={stats.done}     color="#4ade80" />
+        </div>
+
+        {/* ── FORM ── */}
+        {showForm && (
+          <div style={{
+            background: "rgba(30,41,59,0.8)", border: "1px solid rgba(71,85,105,0.5)",
+            borderRadius: 16, padding: 22, marginBottom: 24,
+            boxShadow: "0 20px 50px rgba(0,0,0,0.5)",
+          }}>
+            <div style={{ display: "flex", alignItems: "center", gap: 8, marginBottom: 20 }}>
+              <Icon name="Cpu" size={14} style={{ color: "#f59e0b" }} />
+              <span style={{ fontSize: 11, fontWeight: 900, color: "#f59e0b", textTransform: "uppercase", letterSpacing: "0.12em" }}>
+                AI-Prioritized New Task
+              </span>
+            </div>
+
+            <div style={{ display: "grid", gridTemplateColumns: "repeat(auto-fit, minmax(220px, 1fr))", gap: 16 }}>
+              {/* Task Type */}
+              <div>
+                <label style={labelStyle}>Task Type</label>
+                <div style={{ position: "relative" }}>
+                  <select
+                    value={form.type}
+                    onChange={e => set("type", e.target.value)}
+                    style={{ ...inputStyle, appearance: "none", paddingRight: 32 }}
+                    onFocus={e => e.target.style.borderColor = "rgba(245,158,11,0.6)"}
+                    onBlur={e => e.target.style.borderColor = "rgba(71,85,105,0.5)"}
+                  >
+                    {TASK_TYPES.map(t => <option key={t.value} value={t.value}>{t.value}</option>)}
+                  </select>
+                  <span style={{ position: "absolute", right: 10, top: "50%", transform: "translateY(-50%)", pointerEvents: "none", color: "#64748b" }}>▾</span>
+                </div>
+              </div>
+
+              {/* Description */}
+              <div>
+                <label style={labelStyle}>Description *</label>
+                <input
+                  style={inputStyle}
+                  placeholder="e.g. Load truck for Ettelbruck route"
+                  value={form.description}
+                  onChange={e => set("description", e.target.value)}
+                  onFocus={e => e.target.style.borderColor = "rgba(245,158,11,0.6)"}
+                  onBlur={e => e.target.style.borderColor = "rgba(71,85,105,0.5)"}
+                />
+              </div>
+
+              {/* Location */}
+              <div>
+                <label style={labelStyle}>Location / Aisle</label>
+                <div style={{ position: "relative" }}>
+                  <span style={{ position: "absolute", left: 10, top: "50%", transform: "translateY(-50%)", color: "#64748b" }}>
+                    <Icon name="MapPin" size={13} />
+                  </span>
+                  <input
+                    style={{ ...inputStyle, paddingLeft: 30 }}
+                    placeholder="e.g. Aisle B-4, Dock 2"
+                    value={form.location}
+                    onChange={e => set("location", e.target.value)}
+                    onFocus={e => e.target.style.borderColor = "rgba(245,158,11,0.6)"}
+                    onBlur={e => e.target.style.borderColor = "rgba(71,85,105,0.5)"}
+                  />
+                </div>
+              </div>
+
+              {/* SKU */}
+              <div>
+                <label style={labelStyle}>SKU / Pallet Number</label>
+                <div style={{ position: "relative" }}>
+                  <span style={{ position: "absolute", left: 10, top: "50%", transform: "translateY(-50%)", color: "#64748b" }}>
+                    <Icon name="Hash" size={13} />
+                  </span>
+                  <input
+                    style={{ ...inputStyle, paddingLeft: 30 }}
+                    placeholder="e.g. PLT-3342 or SKU-99021"
+                    value={form.sku}
+                    onChange={e => set("sku", e.target.value)}
+                    onFocus={e => e.target.style.borderColor = "rgba(245,158,11,0.6)"}
+                    onBlur={e => e.target.style.borderColor = "rgba(71,85,105,0.5)"}
+                  />
+                </div>
+              </div>
+
+              {/* Truck departure */}
+              <div>
+                <label style={labelStyle}>Truck Departure Time</label>
+                <div style={{ position: "relative" }}>
+                  <span style={{ position: "absolute", left: 10, top: "50%", transform: "translateY(-50%)", color: "#64748b" }}>
+                    <Icon name="Clock" size={13} />
+                  </span>
+                  <input
+                    type="time"
+                    style={{ ...inputStyle, paddingLeft: 30 }}
+                    value={form.truckDeparture}
+                    onChange={e => set("truckDeparture", e.target.value)}
+                    onFocus={e => e.target.style.borderColor = "rgba(245,158,11,0.6)"}
+                    onBlur={e => e.target.style.borderColor = "rgba(71,85,105,0.5)"}
+                  />
+                </div>
+              </div>
+
+              {/* Notes */}
+              <div>
+                <label style={labelStyle}>Notes</label>
+                <input
+                  style={inputStyle}
+                  placeholder="Additional context..."
+                  value={form.notes}
+                  onChange={e => set("notes", e.target.value)}
+                  onFocus={e => e.target.style.borderColor = "rgba(245,158,11,0.6)"}
+                  onBlur={e => e.target.style.borderColor = "rgba(71,85,105,0.5)"}
+                />
+              </div>
+
+              {/* Toggles — full width */}
+              <div style={{ gridColumn: "1 / -1", display: "flex", flexWrap: "wrap", gap: 20 }}>
+                <Toggle
+                  checked={form.requiresForklift}
+                  onChange={() => set("requiresForklift", !form.requiresForklift)}
+                  label="Requires Forklift"
+                  iconName="Zap"
+                />
+                <Toggle
+                  checked={form.isSafety}
+                  onChange={() => set("isSafety", !form.isSafety)}
+                  label="Safety Hazard"
+                  iconName="ShieldAlert"
+                />
+              </div>
+            </div>
+
+            <button
+              onClick={handleSubmit}
+              disabled={loading || !form.description.trim()}
+              style={{
+                marginTop: 20, width: "100%", display: "flex", alignItems: "center", justifyContent: "center", gap: 10,
+                background: loading || !form.description.trim() ? "rgba(245,158,11,0.3)" : "#f59e0b",
+                color: "#0f172a", fontFamily: "inherit", fontWeight: 900, fontSize: 13,
+                padding: "13px 0", borderRadius: 11, border: "none",
+                cursor: loading || !form.description.trim() ? "not-allowed" : "pointer",
+                boxShadow: "0 4px 20px rgba(245,158,11,0.2)", transition: "background 0.2s",
+              }}
+            >
+              <Icon name={loading ? "RefreshCw" : "Cpu"} size={15} className={loading ? "spin" : ""} />
+              {loading ? "AI IS ANALYSING…" : "ANALYSE & ADD TASK"}
+            </button>
+          </div>
+        )}
+
+        {/* ── FILTERS ── */}
+        <div style={{ display: "flex", flexWrap: "wrap", gap: 8, marginBottom: 20, alignItems: "center" }}>
+          <span style={{ fontSize: 10, color: "#475569", textTransform: "uppercase", letterSpacing: "0.1em", marginRight: 4 }}>Filter:</span>
+          {["All", ...TASK_TYPES.map(t => t.value)].map(v => (
+            <button
+              key={v}
+              onClick={() => setFilterType(v)}
+              style={{
+                fontSize: 11, padding: "4px 12px", borderRadius: 999, fontFamily: "inherit", cursor: "pointer",
+                background: filterType === v ? "rgba(245,158,11,0.15)" : "transparent",
+                border: `1px solid ${filterType === v ? "rgba(245,158,11,0.5)" : "rgba(71,85,105,0.5)"}`,
+                color: filterType === v ? "#fbbf24" : "#64748b",
+                transition: "all 0.2s",
+              }}
+            >{v}</button>
+          ))}
+          <div style={{ width: 1, height: 16, background: "#334155", margin: "0 4px" }} />
+          {["All", "CRITICAL", "HIGH", "MEDIUM", "LOW"].map(v => {
+            const p = v !== "All" ? PRIORITY[v] : null;
+            const active = filterPriority === v;
+            return (
+              <button
+                key={v}
+                onClick={() => setFilterPriority(v)}
+                style={{
+                  fontSize: 11, padding: "4px 12px", borderRadius: 999, fontFamily: "inherit", cursor: "pointer",
+                  background: active && p ? p.badgeBg : active ? "rgba(100,116,139,0.15)" : "transparent",
+                  border: `1px solid ${active && p ? p.badgeBorder : active ? "rgba(100,116,139,0.5)" : "rgba(71,85,105,0.5)"}`,
+                  color: active && p ? p.text : active ? "#94a3b8" : "#64748b",
+                  transition: "all 0.2s",
+                }}
+              >{v}</button>
+            );
+          })}
+        </div>
+
+        {/* ── TASK GRID ── */}
+        {sorted.length === 0 ? (
+          <div style={{ textAlign: "center", padding: "80px 0" }}>
+            <Icon name="Warehouse" size={48} style={{ color: "#1e293b", margin: "0 auto 12px" }} />
+            <p style={{ color: "#334155", fontSize: 13 }}>No tasks match your filters.</p>
+          </div>
+        ) : (
+          <div style={{ display: "grid", gridTemplateColumns: "repeat(auto-fill, minmax(300px, 1fr))", gap: 16 }}>
+            {sorted.map(task => (
+              <TaskCard
+                key={task.id}
+                task={task}
+                onDelete={id => setTasks(prev => prev.filter(t => t.id !== id))}
+                onToggle={id => setTasks(prev => prev.map(t => t.id === id ? { ...t, done: !t.done } : t))}
+              />
+            ))}
+          </div>
+        )}
+
+        {/* ── FOOTER ── */}
+        <p style={{ textAlign: "center", fontSize: 10, color: "#1e293b", marginTop: 48, letterSpacing: "0.12em" }}>
+          WAREHOUSE OPS · AI-POWERED TASK PRIORITIZATION · LUXEMBOURG
+        </p>
+      </div>
+    </div>
+  );
+}
+
+ReactDOM.createRoot(document.getElementById("root")).render(<App />);
+</script>
+
+</body>
+</html>
